@@ -1,0 +1,26 @@
+name: Update E-Paper Schedule
+
+on:
+  schedule:
+    - cron: '*/15 * * * *' # 每 15 分鐘自動更新一次
+  workflow_dispatch:       # 允許喺網頁手動撳掣測試
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Pillow
+        run: pip install pillow
+      - name: Run script
+        run: python generate.py
+      - name: Commit & Push updated files
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add preview.png schedule.bin
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update schedule" && git push)
