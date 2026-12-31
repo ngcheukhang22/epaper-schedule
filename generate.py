@@ -202,4 +202,3 @@ if __name__ == "__main__":
         f.write(all_bin)
     print(f"成功生成 {len(images)} 頁賽程 ({len(all_bin)} bytes)")
 
-
