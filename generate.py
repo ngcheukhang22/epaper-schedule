@@ -20,9 +20,13 @@ COLOR_MAP = {
 }
 
 def load_font(size):
-    # 請將你上傳嘅繁體中文字型改名為 font.ttf 放喺倉庫根目錄
-    if os.path.exists("font.ttf"):
-        return ImageFont.truetype("font.ttf", size)
+    font_paths = [
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "font.ttf"
+    ]
+    for path in font_paths:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)
     return ImageFont.load_default()
 
 def get_matches():
