@@ -81,20 +81,24 @@ def get_hkpl_matches():
         if not title:
             continue
 
-        is_hk_team = any(k in title for k in ("香港", "港隊", "Hong Kong"))
+       is_hk_team = any(k in title for k in ("香港", "港隊", "Hong Kong"))
         tag = "香港隊" if is_hk_team else "港超聯"
-        bracket = re.search(r"[\[【(（]([^\]】)）]{2,5})[\]】)）]", title)
-        if bracket and not is_hk_team:
-            tag = bracket.group(1)
 
-        clean_title = re.sub(r"^[\[【(（][^\]】)）]+[\]】)）]\s*", "", title)
+        # 檢查有冇直播資訊，有就喺標題加上去（例如：港超聯 · 東網）
+        if "東網" in title:
+            tag += "·東網"
+        elif "港台" in title or "RTHK" in title:
+            tag += "·港台"
+
+        # 清走開頭同結尾所有括號內容（例如 (東網直播)、(東網收費直播)）
+        clean_title = re.sub(r"\s*[\[【(（][^\]】)）]*[\]】)）]\s*", " ", title).strip()
         location = str(item.get("location") or item.get("venue") or "").strip()
 
         upcoming.append({
             "dt": dt,
             "date_str": f"{dt.strftime('%m/%d')} ({WEEKDAYS[dt.weekday()]}) {dt.strftime('%H:%M')}",
             "title": clean_title,
-            "tag": tag[:5],
+            "tag": tag,
             "location": location,
             "is_hk_team": is_hk_team,
         })
