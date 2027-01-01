@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""
-generate.py (no-header) - OneTwo.hk / HKPL & HK National Team e-Paper Schedule Generator
-Target: Waveshare ESP32-S3-ePaper-1.54G (200x200, 4-color: Black, White, Yellow, Red)
-Outputs:
-  - preview.png   (grid preview of all pages for GitHub inspection)
-  - schedule.bin  (raw packed 2-bit-per-pixel pages WITHOUT 8-byte EP4C header)
-"""
-
 import json
 import os
 import re
@@ -71,10 +63,11 @@ def resolve_cjk_font_path() -> Optional[str]:
     if _RESOLVED_FONT_PATH is not None:
         return _RESOLVED_FONT_PATH or None
 
+    base_dir = os.path.dirname(os.path.abspath(__file__))
     candidates = [
         FONT_PATH,
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "font.ttf"),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "font.otf"),
+        os.path.join(base_dir, "font.ttf"),
+        os.path.join(base_dir, "font.otf"),
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
@@ -86,7 +79,7 @@ def resolve_cjk_font_path() -> Optional[str]:
             _RESOLVED_FONT_PATH = path
             return path
 
-    fallback_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "NotoSansTC-fallback.ttf")
+    fallback_path = os.path.join(base_dir, "NotoSansTC-fallback.ttf")
     if not os.path.exists(fallback_path):
         url = "https://github.com/google/fonts/raw/main/ofl/notosanstc/NotoSansTC%5Bwght%5D.ttf"
         try:
@@ -254,4 +247,194 @@ def load_fixtures() -> List[Dict[str, Any]]:
     if API_URL:
         try:
             req = urllib.request.Request(API_URL, headers={"User-Agent": "OneTwo-ePaper/1.0"})
-            
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                parsed = extract_fixtures(payload)
+                if parsed:
+                    return parsed
+        except Exception as exc:
+            print(f"[WARN] Failed to fetch API feed: {exc}")
+
+    sample = [
+        {"competition": "港超聯", "datetime": "2027-01-02 15:00", "home": "東區", "away": "理文", "venue": "小西灣運動場"},
+        {"competition": "港超聯", "datetime": "2027-01-02 15:00", "home": "和富九龍城", "away": "至尊沙田", "venue": "啟德青年運動場"},
+        {"competition": "港超聯", "datetime": "2027-01-03 16:30", "home": "港會", "away": "南區", "venue": "香港足球會足球場"},
+    ]
+    return extract_fixtures(sample)
+
+
+def measure_text(text: str, font: ImageFont.ImageFont) -> Tuple[int, int]:
+    bbox = font.getbbox(text)
+    return bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+
+def _fit_text_width(text: str, max_px: int, start_size: int, min_size: int = 10, bold: bool = True) -> Tuple[ImageFont.ImageFont, int]:
+    size = start_size
+    font = load_font(size, bold=bold)
+    while size > min_size:
+        w, _ = measure_text(text, font)
+        if w <= max_px:
+            return font, w
+        size -= 1
+        font = load_font(size, bold=bold)
+    w, _ = measure_text(text, font)
+    return font, w
+
+
+def draw_crisp_text(img: Image.Image, x: int, y: int, text: str, font: ImageFont.ImageFont, fill: Tuple[int, int, int], threshold: int = 110) -> None:
+    if not text:
+        return
+    left, top, right, bottom = font.getbbox(text)
+    mw = max(1, right - left + 2)
+    mh = max(1, bottom - top + 2)
+    mask = Image.new("L", (mw, mh), 0)
+    ImageDraw.Draw(mask).text((-left + 1, -top + 1), text, font=font, fill=255)
+    mono_mask = mask.point(lambda p: 255 if p >= threshold else 0, mode="1")
+    color_layer = Image.new("RGB", (mw, mh), fill)
+    img.paste(color_layer, (x + left - 1, y + top - 1), mono_mask)
+
+
+def draw_centered_crisp_text(img: Image.Image, text: str, y: int, font: ImageFont.ImageFont, fill: Tuple[int, int, int], threshold: int = 110) -> None:
+    w, _ = measure_text(text, font)
+    draw_crisp_text(img, max(4, (WIDTH - w) // 2), y, text, font=font, fill=fill, threshold=threshold)
+
+
+def draw_header_bar(img: Image.Image, draw: ImageDraw.ImageDraw, left_label: str, page_tag: str) -> None:
+    bar_h = 26
+    gap = 6
+    pad_x = 6
+    draw.rectangle([0, 0, WIDTH, bar_h], fill=RGB_YELLOW)
+
+    f_pg = load_font(12, bold=True)
+    pg_w, _ = measure_text(page_tag, f_pg)
+    pg_x = WIDTH - pg_w - pad_x
+    draw_crisp_text(img, pg_x, 5, page_tag, font=f_pg, fill=RGB_BLACK, threshold=90)
+
+    usable_w = max(40, pg_x - pad_x - gap)
+    f_hdr, _ = _fit_text_width(left_label, max_px=usable_w, start_size=13, min_size=10, bold=True)
+    draw_crisp_text(img, pad_x, 5, left_label, font=f_hdr, fill=RGB_BLACK, threshold=90)
+
+
+def build_overview_page(fixtures: List[Dict[str, Any]], page_tag: str) -> Image.Image:
+    img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
+    draw = ImageDraw.Draw(img)
+    draw_header_bar(img, draw, "港隊/港超總覽", page_tag)
+
+    f_meta = load_font(12, bold=False)
+    f_match = load_font(14, bold=True)
+    y = 33
+    for fx in fixtures[:3]:
+        meta = f"{fx['date']} {fx['time']} {shorten_venue_for_overview(fx['venue'])}".strip()
+        draw_crisp_text(img, 6, y, meta[:32], font=f_meta, fill=RGB_RED, threshold=95)
+        y += 16
+        draw_crisp_text(img, 6, y, f"{fx['home']} vs {fx['away']}"[:24], font=f_match, fill=RGB_BLACK, threshold=95)
+        y += 22
+        draw.line([(6, y - 4), (WIDTH - 6, y - 4)], fill=(210, 210, 210), width=1)
+        y += 5
+    return img
+
+
+def build_single_match_page(fx: Dict[str, Any], page_tag: str) -> Image.Image:
+    img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
+    draw = ImageDraw.Draw(img)
+    draw_header_bar(img, draw, fx["competition"], page_tag)
+
+    f_dt = load_font(15, bold=True)
+    f_team = load_font(22, bold=True)
+    f_vs = load_font(12, bold=True)
+    f_venue = load_font(13, bold=False)
+
+    draw_centered_crisp_text(img, f"{fx['date']}  {fx['time']}", 36, f_dt, RGB_BLACK, threshold=95)
+    draw_centered_crisp_text(img, fx["home"], 66, f_team if len(fx["home"]) <= 4 else load_font(18, bold=True), RGB_BLACK, threshold=95)
+
+    vs_w, _ = measure_text("VS", f_vs)
+    vx = (WIDTH - vs_w) // 2
+    draw.rectangle([vx - 6, 102, vx + vs_w + 6, 120], fill=RGB_RED)
+    draw_crisp_text(img, vx, 103, "VS", font=f_vs, fill=RGB_WHITE, threshold=70)
+
+    draw_centered_crisp_text(img, fx["away"], 127, f_team if len(fx["away"]) <= 4 else load_font(18, bold=True), RGB_BLACK, threshold=95)
+    if fx["venue"]:
+        draw_centered_crisp_text(img, fx["venue"][:22], 171, f_venue, (80, 80, 80), threshold=95)
+    return img
+
+
+def build_three_per_page(fixtures: List[Dict[str, Any]], start_idx: int, page_tag: str) -> Image.Image:
+    img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
+    draw = ImageDraw.Draw(img)
+    draw_header_bar(img, draw, "三場速覽", page_tag)
+
+    f_sub = load_font(12, bold=True)
+    f_row = load_font(14, bold=True)
+    y = 33
+    for fx in fixtures[start_idx : start_idx + 3]:
+        sub_txt = f"{fx['date']} {fx['time']} {shorten_venue_for_overview(fx['venue'])}".strip()
+        draw_crisp_text(img, 6, y, sub_txt[:32], font=f_sub, fill=RGB_RED, threshold=95)
+        y += 16
+        draw_crisp_text(img, 6, y, f"{fx['home']} vs {fx['away']}"[:24], font=f_row, fill=RGB_BLACK, threshold=95)
+        y += 22
+        draw.line([(6, y - 4), (WIDTH - 6, y - 4)], fill=(200, 200, 200), width=1)
+        y += 5
+    return img
+
+
+def quantize_to_4color(img: Image.Image) -> List[int]:
+    pixels = list(img.convert("RGB").getdata())
+    indices: List[int] = []
+    for r, g, b in pixels:
+        best_idx = IDX_WHITE
+        best_dist = 10**9
+        for idx, (pr, pg, pb) in PALETTE_RGB.items():
+            dist = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = idx
+        indices.append(best_idx)
+    return indices
+
+
+def pack_pages_bin(pages: List[Image.Image]) -> bytes:
+    out = bytearray()
+    for page in pages:
+        idx_list = quantize_to_4color(page)
+        for i in range(0, len(idx_list), 4):
+            b = (
+                ((idx_list[i] & 0x3) << 6)
+                | ((idx_list[i + 1] & 0x3) << 4)
+                | ((idx_list[i + 2] & 0x3) << 2)
+                | (idx_list[i + 3] & 0x3)
+            )
+            out.append(b)
+    return bytes(out)
+
+
+def build_preview_grid(pages: List[Image.Image]) -> Image.Image:
+    cols = len(pages)
+    gap = 6
+    grid = Image.new("RGB", (cols * WIDTH + (cols + 1) * gap, HEIGHT + 2 * gap), (30, 35, 42))
+    for i, p in enumerate(pages):
+        grid.paste(p, (gap + i * (WIDTH + gap), gap))
+    return grid
+
+
+def main() -> None:
+    fixtures = load_fixtures()
+    pages: List[Image.Image] = []
+    total_pages = 1 + len(fixtures)
+
+    pages.append(build_overview_page(fixtures, f"1/{total_pages}"))
+    for i, fx in enumerate(fixtures, start=2):
+        pages.append(build_single_match_page(fx, f"{i}/{total_pages}"))
+    if len(fixtures) >= 3:
+        pages.append(build_three_per_page(fixtures, 0, "3/P"))
+
+    bin_data = pack_pages_bin(pages)
+    with open(OUTPUT_BIN, "wb") as f:
+        f.write(bin_data)
+
+    preview = build_preview_grid(pages)
+    preview.save(OUTPUT_PREVIEW, format="PNG")
+    print(f"Generated {OUTPUT_BIN} ({len(bin_data)} bytes, {len(pages)} raw pages) and {OUTPUT_PREVIEW}")
+
+
+if __name__ == "__main__":
+    main()
