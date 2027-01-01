@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-generate.py - OneTwo.hk / HKPL & HK National Team e-Paper Schedule Generator
+generate.py (v2) - OneTwo.hk / HKPL & HK National Team e-Paper Schedule Generator
 Target: Waveshare ESP32-S3-ePaper-1.54G (200x200, 4-color: Black, White, Yellow, Red)
 Outputs:
   - preview.png   (grid preview of all pages for GitHub inspection)
@@ -56,6 +56,85 @@ VENUE_SHORT_MAP = {
     "啟德主場館": "啟德主場",
 }
 
+# Cache verified CJK font path so we only probe once per run
+_RESOLVED_FONT_PATH: Optional[str] = None
+_FONT_CACHE: Dict[int, ImageFont.ImageFont] = {}
+
+
+# ---------------------------------------------------------------------------
+# Font Resolution (Auto-detect & Fallback if font.ttf lacks CJK)
+# ---------------------------------------------------------------------------
+def _font_has_cjk(path: str) -> bool:
+    try:
+        test_font = ImageFont.truetype(path, size=16)
+        for ch in ("港", "南", "區", "東"):
+            mask = test_font.getmask(ch)
+            if mask.getbbox() is None:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def resolve_cjk_font_path() -> Optional[str]:
+    global _RESOLVED_FONT_PATH
+    if _RESOLVED_FONT_PATH is not None:
+        return _RESOLVED_FONT_PATH or None
+
+    candidates = [
+        FONT_PATH,
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "font.ttf"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "font.otf"),
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+    ]
+    for path in candidates:
+        if path and os.path.exists(path) and _font_has_cjk(path):
+            _RESOLVED_FONT_PATH = path
+            print(f"[INFO] Using CJK font: {path}")
+            return path
+
+    # Auto-download Noto Sans TC to local cache if running in GitHub Actions without a valid CJK font
+    fallback_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "NotoSansTC-fallback.ttf")
+    if not os.path.exists(fallback_path):
+        url = "https://github.com/google/fonts/raw/main/ofl/notosanstc/NotoSansTC%5Bwght%5D.ttf"
+        try:
+            print(f"[WARN] {FONT_PATH} missing CJK glyphs; downloading Noto Sans TC fallback...")
+            req = urllib.request.Request(url, headers={"User-Agent": "OneTwo-ePaper/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                with open(fallback_path, "wb") as f:
+                    f.write(resp.read())
+        except Exception as exc:
+            print(f"[ERROR] Failed to download fallback font: {exc}")
+
+    if os.path.exists(fallback_path) and _font_has_cjk(fallback_path):
+        _RESOLVED_FONT_PATH = fallback_path
+        print(f"[INFO] Using downloaded fallback CJK font: {fallback_path}")
+        return fallback_path
+
+    _RESOLVED_FONT_PATH = ""
+    print("[ERROR] No valid Traditional Chinese font found! Chinese text may render as boxes.")
+    return None
+
+
+def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
+    if size in _FONT_CACHE:
+        return _FONT_CACHE[size]
+    path = resolve_cjk_font_path()
+    if path:
+        try:
+            font = ImageFont.truetype(path, size=size)
+            _FONT_CACHE[size] = font
+            return font
+        except Exception:
+            pass
+    font = ImageFont.load_default()
+    _FONT_CACHE[size] = font
+    return font
+
 
 # ---------------------------------------------------------------------------
 # Text Normalization & Filtering
@@ -78,8 +157,7 @@ def shorten_venue_for_overview(venue: str) -> str:
         if full in s:
             return s.replace(full, short)
     # Strip trailing 運動場 for overview/summary pages (e.g. 小西灣運動場 -> 小西灣)
-    s = re.sub(r"運動場$", "", s).strip()
-    return s
+    return re.sub(r"運動場$", "", s).strip()
 
 
 def clean_broadcast(raw: str) -> str:
@@ -278,24 +356,8 @@ def load_fixtures() -> List[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Typography & Drawing Helpers
+# Drawing Helpers (with Header Collision Prevention)
 # ---------------------------------------------------------------------------
-def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
-    candidates = [
-        FONT_PATH,
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc" if bold else "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-        "/System/Library/Fonts/PingFang.ttc",
-    ]
-    for path in candidates:
-        if path and os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, size=size)
-            except Exception:
-                continue
-    return ImageFont.load_default()
-
-
 def _fit_text_width(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -336,10 +398,6 @@ def draw_header_bar(
     broadcast: str,
     page_tag: str,
 ) -> bool:
-    """
-    Draws the top yellow header bar with collision prevention.
-    Returns True if the LIVE badge had to be moved to a secondary row below the bar.
-    """
     bar_h = 26
     gap = 4
     pad_x = 6
@@ -363,7 +421,6 @@ def draw_header_bar(
             draw, left_label, max_px=comp_max_w, start_size=11, min_size=8, bold=True
         )
 
-        # Fallback: place LIVE tag cleanly below the header bar if still too tight
         if comp_w + gap + live_w > usable_w:
             f_hdr, _ = _fit_text_width(
                 draw, left_label, max_px=usable_w, start_size=11, min_size=9, bold=True
