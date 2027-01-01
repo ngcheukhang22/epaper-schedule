@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-generate.py (v3) - OneTwo.hk / HKPL & HK National Team e-Paper Schedule Generator
+generate.py (v4) - OneTwo.hk / HKPL & HK National Team e-Paper Schedule Generator
 Target: Waveshare ESP32-S3-ePaper-1.54G (200x200, 4-color: Black, White, Yellow, Red)
 Outputs:
   - preview.png   (grid preview of all pages for GitHub inspection)
   - schedule.bin  (packed 2-bit-per-pixel 4-color pages for ESP32-S3 e-Paper)
-Changes in v3:
-  - Removed broadcast / LIVE: column completely for a cleaner 200x200 header bar
-  - Retained CJK font auto-detection & fallback (keeps 源泉圓體 font.ttf if valid)
+Changes in v4:
+  - Crisp 1-bit/4-color hard-thresholded glyph rendering (avoids anti-aliased fringe/fraying)
+  - Proper CJK font fallback + static font support (avoids variable-font rendering glitches)
+  - Removed broadcast / LIVE: column completely for clean header & spacing
   - Retained 南區 -> 冠忠南區 normalization
   - Retained venue shorthand on overview/3-per-page, full venue on single-match page
   - Retained U-22 fixture exclusion
@@ -147,12 +148,10 @@ def normalize_team_name(name: str) -> str:
     s = re.sub(r"\s+", " ", str(name or "")).strip()
     if not s:
         return ""
-    # Replace 南區 with 冠忠南區 without turning 冠忠南區 into 冠忠冠忠南區
     return re.sub(r"(?<!冠忠)南區", "冠忠南區", s)
 
 
 def strip_broadcast_parentheticals(text: str) -> str:
-    """Remove broadcast hints like （東網直播） or (LIVE) from titles."""
     if not text:
         return ""
     return re.sub(
@@ -330,64 +329,93 @@ def load_fixtures() -> List[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Drawing Helpers
+# Crisp Text Rendering Helpers (1-bit mask for e-Paper)
 # ---------------------------------------------------------------------------
+def measure_text(text: str, font: ImageFont.ImageFont) -> Tuple[int, int]:
+    bbox = font.getbbox(text)
+    return bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+
 def _fit_text_width(
-    draw: ImageDraw.ImageDraw,
     text: str,
     max_px: int,
     start_size: int,
-    min_size: int = 9,
+    min_size: int = 10,
     bold: bool = True,
 ) -> Tuple[ImageFont.ImageFont, int]:
     size = start_size
     font = load_font(size, bold=bold)
     while size > min_size:
-        bbox = draw.textbbox((0, 0), text, font=font)
-        w = bbox[2] - bbox[0]
+        w, _ = measure_text(text, font)
         if w <= max_px:
             return font, w
         size -= 1
         font = load_font(size, bold=bold)
-    bbox = draw.textbbox((0, 0), text, font=font)
-    return font, bbox[2] - bbox[0]
+    w, _ = measure_text(text, font)
+    return font, w
 
 
-def draw_centered_text(
-    draw: ImageDraw.ImageDraw,
+def draw_crisp_text(
+    img: Image.Image,
+    x: int,
+    y: int,
+    text: str,
+    font: ImageFont.ImageFont,
+    fill: Tuple[int, int, int],
+    threshold: int = 110,
+) -> None:
+    """
+    Renders text using a hard-thresholded alpha mask so small CJK strokes
+    do not turn into blurry/frayed anti-aliased grey pixels on 4-color e-Paper.
+    """
+    if not text:
+        return
+    bbox = font.getbbox(text)
+    left, top, right, bottom = bbox
+    mw = max(1, right - left + 2)
+    mh = max(1, bottom - top + 2)
+
+    mask = Image.new("L", (mw, mh), 0)
+    mdraw = ImageDraw.Draw(mask)
+    mdraw.text((-left + 1, -top + 1), text, font=font, fill=255)
+    mono_mask = mask.point(lambda p: 255 if p >= threshold else 0, mode="1")
+
+    color_layer = Image.new("RGB", (mw, mh), fill)
+    img.paste(color_layer, (x + left - 1, y + top - 1), mono_mask)
+
+
+def draw_centered_crisp_text(
+    img: Image.Image,
     text: str,
     y: int,
     font: ImageFont.ImageFont,
     fill: Tuple[int, int, int],
+    threshold: int = 110,
 ) -> None:
-    bbox = draw.textbbox((0, 0), text, font=font)
-    w = bbox[2] - bbox[0]
+    w, _ = measure_text(text, font)
     x = max(4, (WIDTH - w) // 2)
-    draw.text((x, y), text, font=font, fill=fill)
+    draw_crisp_text(img, x, y, text, font=font, fill=fill, threshold=threshold)
 
 
 def draw_header_bar(
+    img: Image.Image,
     draw: ImageDraw.ImageDraw,
     left_label: str,
     page_tag: str,
 ) -> None:
-    """Clean top yellow bar: competition/title on left, page counter on right."""
     bar_h = 26
     gap = 6
     pad_x = 6
     draw.rectangle([0, 0, WIDTH, bar_h], fill=RGB_YELLOW)
 
-    f_pg = load_font(11, bold=True)
-    pg_bbox = draw.textbbox((0, 0), page_tag, font=f_pg)
-    pg_w = pg_bbox[2] - pg_bbox[0]
+    f_pg = load_font(12, bold=True)
+    pg_w, _ = measure_text(page_tag, f_pg)
     pg_x = WIDTH - pg_w - pad_x
-    draw.text((pg_x, 6), page_tag, font=f_pg, fill=RGB_BLACK)
+    draw_crisp_text(img, pg_x, 5, page_tag, font=f_pg, fill=RGB_BLACK, threshold=90)
 
     usable_w = max(40, pg_x - pad_x - gap)
-    f_hdr, _ = _fit_text_width(
-        draw, left_label, max_px=usable_w, start_size=12, min_size=9, bold=True
-    )
-    draw.text((pad_x, 6), left_label, font=f_hdr, fill=RGB_BLACK)
+    f_hdr, _ = _fit_text_width(left_label, max_px=usable_w, start_size=13, min_size=10, bold=True)
+    draw_crisp_text(img, pad_x, 5, left_label, font=f_hdr, fill=RGB_BLACK, threshold=90)
 
 
 # ---------------------------------------------------------------------------
@@ -396,22 +424,22 @@ def draw_header_bar(
 def build_overview_page(fixtures: List[Dict[str, Any]], page_tag: str) -> Image.Image:
     img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
     draw = ImageDraw.Draw(img)
-    draw_header_bar(draw, "港隊/港超總覽", page_tag)
+    draw_header_bar(img, draw, "港隊/港超總覽", page_tag)
 
-    f_meta = load_font(11, bold=False)
-    f_match = load_font(13, bold=True)
+    f_meta = load_font(12, bold=False)
+    f_match = load_font(14, bold=True)
 
-    y = 34
+    y = 33
     for fx in fixtures[:3]:
         short_venue = shorten_venue_for_overview(fx["venue"])
         meta = f"{fx['date']} {fx['time']} {short_venue}".strip()
-        draw.text((6, y), meta[:36], font=f_meta, fill=RGB_RED)
-        y += 15
+        draw_crisp_text(img, 6, y, meta[:32], font=f_meta, fill=RGB_RED, threshold=95)
+        y += 16
         match_line = f"{fx['home']} vs {fx['away']}"
-        draw.text((6, y), match_line[:26], font=f_match, fill=RGB_BLACK)
+        draw_crisp_text(img, 6, y, match_line[:24], font=f_match, fill=RGB_BLACK, threshold=95)
         y += 22
         draw.line([(6, y - 4), (WIDTH - 6, y - 4)], fill=(210, 210, 210), width=1)
-        y += 6
+        y += 5
 
     return img
 
@@ -419,30 +447,28 @@ def build_overview_page(fixtures: List[Dict[str, Any]], page_tag: str) -> Image.
 def build_single_match_page(fx: Dict[str, Any], page_tag: str) -> Image.Image:
     img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
     draw = ImageDraw.Draw(img)
-    draw_header_bar(draw, fx["competition"], page_tag)
+    draw_header_bar(img, draw, fx["competition"], page_tag)
 
-    f_dt = load_font(14, bold=True)
+    f_dt = load_font(15, bold=True)
     f_team = load_font(22, bold=True)
     f_vs = load_font(12, bold=True)
-    f_venue = load_font(12, bold=False)
+    f_venue = load_font(13, bold=False)
 
-    draw_centered_text(draw, f"{fx['date']}  {fx['time']}", 38, f_dt, RGB_BLACK)
+    draw_centered_crisp_text(img, f"{fx['date']}  {fx['time']}", 36, f_dt, RGB_BLACK, threshold=95)
 
-    home_font = f_team if len(fx["home"]) <= 4 else load_font(17, bold=True)
-    draw_centered_text(draw, fx["home"], 68, home_font, RGB_BLACK)
+    home_font = f_team if len(fx["home"]) <= 4 else load_font(18, bold=True)
+    draw_centered_crisp_text(img, fx["home"], 66, home_font, RGB_BLACK, threshold=95)
 
-    vs_bbox = draw.textbbox((0, 0), "VS", font=f_vs)
-    vs_w = vs_bbox[2] - vs_bbox[0]
+    vs_w, _ = measure_text("VS", f_vs)
     vx = (WIDTH - vs_w) // 2
     draw.rectangle([vx - 6, 102, vx + vs_w + 6, 120], fill=RGB_RED)
-    draw.text((vx, 104), "VS", font=f_vs, fill=RGB_WHITE)
+    draw_crisp_text(img, vx, 103, "VS", font=f_vs, fill=RGB_WHITE, threshold=70)
 
-    away_font = f_team if len(fx["away"]) <= 4 else load_font(17, bold=True)
-    draw_centered_text(draw, fx["away"], 128, away_font, RGB_BLACK)
+    away_font = f_team if len(fx["away"]) <= 4 else load_font(18, bold=True)
+    draw_centered_crisp_text(img, fx["away"], 127, away_font, RGB_BLACK, threshold=95)
 
-    # Single-match page preserves the full venue name
     if fx["venue"]:
-        draw_centered_text(draw, fx["venue"][:24], 172, f_venue, (90, 90, 90))
+        draw_centered_crisp_text(img, fx["venue"][:22], 171, f_venue, (80, 80, 80), threshold=95)
 
     return img
 
@@ -450,21 +476,21 @@ def build_single_match_page(fx: Dict[str, Any], page_tag: str) -> Image.Image:
 def build_three_per_page(fixtures: List[Dict[str, Any]], start_idx: int, page_tag: str) -> Image.Image:
     img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
     draw = ImageDraw.Draw(img)
-    draw_header_bar(draw, "三場速覽", page_tag)
+    draw_header_bar(img, draw, "三場速覽", page_tag)
 
-    f_sub = load_font(11, bold=True)
-    f_row = load_font(13, bold=True)
+    f_sub = load_font(12, bold=True)
+    f_row = load_font(14, bold=True)
 
     y = 33
     for fx in fixtures[start_idx : start_idx + 3]:
         short_venue = shorten_venue_for_overview(fx["venue"])
         sub_txt = f"{fx['date']} {fx['time']} {short_venue}".strip()
-        draw.text((6, y), sub_txt[:34], font=f_sub, fill=RGB_RED)
-        y += 15
-        draw.text((6, y), f"{fx['home']} vs {fx['away']}"[:26], font=f_row, fill=RGB_BLACK)
+        draw_crisp_text(img, 6, y, sub_txt[:32], font=f_sub, fill=RGB_RED, threshold=95)
+        y += 16
+        draw_crisp_text(img, 6, y, f"{fx['home']} vs {fx['away']}"[:24], font=f_row, fill=RGB_BLACK, threshold=95)
         y += 22
         draw.line([(6, y - 4), (WIDTH - 6, y - 4)], fill=(200, 200, 200), width=1)
-        y += 6
+        y += 5
 
     return img
 
