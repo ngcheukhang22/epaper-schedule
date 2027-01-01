@@ -296,6 +296,27 @@ def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def _fit_text_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    max_px: int,
+    start_size: int,
+    min_size: int = 8,
+    bold: bool = True,
+) -> Tuple[ImageFont.ImageFont, int]:
+    size = start_size
+    font = load_font(size, bold=bold)
+    while size > min_size:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        w = bbox[2] - bbox[0]
+        if w <= max_px:
+            return font, w
+        size -= 1
+        font = load_font(size, bold=bold)
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return font, bbox[2] - bbox[0]
+
+
 def draw_centered_text(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -314,27 +335,52 @@ def draw_header_bar(
     left_label: str,
     broadcast: str,
     page_tag: str,
-) -> None:
+) -> bool:
+    """
+    Draws the top yellow header bar with collision prevention.
+    Returns True if the LIVE badge had to be moved to a secondary row below the bar.
+    """
     bar_h = 26
+    gap = 4
+    pad_x = 6
     draw.rectangle([0, 0, WIDTH, bar_h], fill=RGB_YELLOW)
 
-    f_hdr = load_font(12, bold=True)
-    f_live = load_font(11, bold=True)
-    f_pg = load_font(11, bold=True)
-
+    f_pg = load_font(10, bold=True)
     pg_bbox = draw.textbbox((0, 0), page_tag, font=f_pg)
-    pg_x = WIDTH - (pg_bbox[2] - pg_bbox[0]) - 6
-    draw.text((pg_x, 6), page_tag, font=f_pg, fill=RGB_BLACK)
+    pg_w = pg_bbox[2] - pg_bbox[0]
+    pg_x = WIDTH - pg_w - pad_x
+    draw.text((pg_x, 7), page_tag, font=f_pg, fill=RGB_BLACK)
 
-    draw.text((6, 6), left_label, font=f_hdr, fill=RGB_BLACK)
-    lbl_bbox = draw.textbbox((6, 6), left_label, font=f_hdr)
+    usable_w = pg_x - pad_x - gap
 
     if broadcast:
         live_txt = f"LIVE:{broadcast}"
-        live_bbox = draw.textbbox((0, 0), live_txt, font=f_live)
-        live_x = lbl_bbox[2] + 6
-        if live_x + (live_bbox[2] - live_bbox[0]) + 4 < pg_x:
-            draw.text((live_x, 7), live_txt, font=f_live, fill=RGB_RED)
+        f_live, live_w = _fit_text_width(
+            draw, live_txt, max_px=int(usable_w * 0.52), start_size=10, min_size=8, bold=True
+        )
+        comp_max_w = max(24, usable_w - live_w - gap)
+        f_hdr, comp_w = _fit_text_width(
+            draw, left_label, max_px=comp_max_w, start_size=11, min_size=8, bold=True
+        )
+
+        # Fallback: place LIVE tag cleanly below the header bar if still too tight
+        if comp_w + gap + live_w > usable_w:
+            f_hdr, _ = _fit_text_width(
+                draw, left_label, max_px=usable_w, start_size=11, min_size=9, bold=True
+            )
+            draw.text((pad_x, 7), left_label, font=f_hdr, fill=RGB_BLACK)
+            draw.text((WIDTH - live_w - pad_x, bar_h + 3), live_txt, font=f_live, fill=RGB_RED)
+            return True
+
+        draw.text((pad_x, 7), left_label, font=f_hdr, fill=RGB_BLACK)
+        draw.text((pad_x + comp_w + gap, 7), live_txt, font=f_live, fill=RGB_RED)
+        return False
+
+    f_hdr, _ = _fit_text_width(
+        draw, left_label, max_px=usable_w, start_size=11, min_size=9, bold=True
+    )
+    draw.text((pad_x, 7), left_label, font=f_hdr, fill=RGB_BLACK)
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -366,14 +412,15 @@ def build_overview_page(fixtures: List[Dict[str, Any]], page_tag: str) -> Image.
 def build_single_match_page(fx: Dict[str, Any], page_tag: str) -> Image.Image:
     img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
     draw = ImageDraw.Draw(img)
-    draw_header_bar(draw, fx["competition"], fx["broadcast"], page_tag)
+    live_wrapped = draw_header_bar(draw, fx["competition"], fx["broadcast"], page_tag)
 
     f_dt = load_font(14, bold=True)
     f_team = load_font(22, bold=True)
     f_vs = load_font(12, bold=True)
     f_venue = load_font(12, bold=False)
 
-    draw_centered_text(draw, f"{fx['date']}  {fx['time']}", 38, f_dt, RGB_BLACK)
+    dt_y = 44 if live_wrapped else 38
+    draw_centered_text(draw, f"{fx['date']}  {fx['time']}", dt_y, f_dt, RGB_BLACK)
 
     home_font = f_team if len(fx["home"]) <= 4 else load_font(17, bold=True)
     draw_centered_text(draw, fx["home"], 68, home_font, RGB_BLACK)
@@ -465,8 +512,7 @@ def build_preview_grid(pages: List[Image.Image]) -> Image.Image:
     gap = 6
     grid = Image.new("RGB", (cols * WIDTH + (cols + 1) * gap, HEIGHT + 2 * gap), (30, 35, 42))
     for i, p in enumerate(pages):
-        x = gap + i * (WIDTH + gap)
-        grid.paste(p, (x, gap))
+        grid.paste(p, (gap + i * (WIDTH + gap), gap))
     return grid
 
 
@@ -492,4 +538,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
