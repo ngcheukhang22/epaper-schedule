@@ -1,440 +1,249 @@
-#!/usr/bin/env python3
-import json
 import os
 import re
-import urllib.request
-from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
-from zoneinfo import ZoneInfo
-
+import requests
 from PIL import Image, ImageDraw, ImageFont
+from datetime import datetime, timezone, timedelta
 
-WIDTH = 200
-HEIGHT = 200
-HK_TZ = ZoneInfo("Asia/Hong_Kong")
+API_URL = "https://script.google.com/macros/s/AKfycbxG8pxVsDi0o8h2UAEhb6wH9Bj08CaZvH4sfA0cgzKAMCBH1IfSHYFI6fRqbouqdro14w/exec"
+WIDTH, HEIGHT = 200, 200
+HK_TZ = timezone(timedelta(hours=8))
+MAX_MATCHES = 4  # 1 頁總覽 + 4 頁單場 = 總共 5 頁
 
-API_URL = os.environ.get("FIXTURES_API_URL", "").strip()
-FONT_PATH = os.environ.get("EPAPER_FONT_PATH", "font.ttf")
-OUTPUT_BIN = os.environ.get("OUTPUT_BIN", "schedule.bin")
-OUTPUT_PREVIEW = os.environ.get("OUTPUT_PREVIEW", "preview.png")
+BLACK  = (0, 0, 0)
+WHITE  = (255, 255, 255)
+YELLOW = (255, 255, 0)
+RED    = (255, 0, 0)
 
-IDX_BLACK = 0x0
-IDX_WHITE = 0x1
-IDX_YELLOW = 0x2
-IDX_RED = 0x3
+COLOR_MAP = {BLACK: 0x0, WHITE: 0x1, YELLOW: 0x2, RED: 0x3}
+WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"]
 
-RGB_BLACK = (0, 0, 0)
-RGB_WHITE = (255, 255, 255)
-RGB_YELLOW = (255, 230, 0)
-RGB_RED = (210, 25, 25)
+# 嚴格排除非港隊／港超賽事
+EXCLUDE_KEYWORDS = ("u22", "u-22", "u 22", "女子", "女足", "women", "五人", "futsal")
 
-PALETTE_RGB = {
-    IDX_BLACK: RGB_BLACK,
-    IDX_WHITE: RGB_WHITE,
-    IDX_YELLOW: RGB_YELLOW,
-    IDX_RED: RGB_RED,
-}
+def load_font(size):
+    for path in ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", "font.ttf"):
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
 
-VENUE_SHORT_MAP = {
-    "香港足球會足球場": "港會場",
-    "啟德青年運動場": "啟德青年",
-    "香港大球場": "大球場",
-    "旺角大球場": "旺角場",
-    "啟德主場館": "啟德主場",
-}
-
-_RESOLVED_FONT_PATH: Optional[str] = None
-_FONT_CACHE: Dict[int, ImageFont.ImageFont] = {}
-
-
-def _font_has_cjk(path: str) -> bool:
+def parse_datetime(dt_str):
+    if not dt_str:
+        return None
+    s = str(dt_str).strip()
     try:
-        test_font = ImageFont.truetype(path, size=16)
-        for ch in ("港", "南", "區", "東"):
-            if test_font.getmask(ch).getbbox() is None:
-                return False
-        return True
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=HK_TZ)
+        return dt.astimezone(HK_TZ)
     except Exception:
-        return False
+        return None
 
+def get_hkpl_matches():
+    try:
+        resp = requests.get(API_URL, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as e:
+        print(f"讀取 API 失敗: {e}")
+        return []
 
-def resolve_cjk_font_path() -> Optional[str]:
-    global _RESOLVED_FONT_PATH
-    if _RESOLVED_FONT_PATH is not None:
-        return _RESOLVED_FONT_PATH or None
+    raw_list = []
+    if isinstance(data, dict):
+        if "hkpl" in data and isinstance(data["hkpl"], list):
+            raw_list = data["hkpl"]
+        else:
+            for k in ("events", "data", "items", "matches"):
+                if k in data and isinstance(data[k], list):
+                    raw_list = data[k]
+                    break
+            if not raw_list:
+                for v in data.values():
+                    if isinstance(v, list):
+                        raw_list.extend(v)
+    elif isinstance(data, list):
+        raw_list = data
 
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        FONT_PATH,
-        os.path.join(base_dir, "font.ttf"),
-        os.path.join(base_dir, "font.otf"),
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/System/Library/Fonts/PingFang.ttc",
-    ]
-    for path in candidates:
-        if path and os.path.exists(path) and _font_has_cjk(path):
-            _RESOLVED_FONT_PATH = path
-            return path
+    now_hk = datetime.now(HK_TZ)
+    cutoff = now_hk - timedelta(hours=2)
+    upcoming = []
 
-    fallback_path = os.path.join(base_dir, "NotoSansTC-fallback.ttf")
-    if not os.path.exists(fallback_path):
-        url = "https://github.com/google/fonts/raw/main/ofl/notosanstc/NotoSansTC%5Bwght%5D.ttf"
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "OneTwo-ePaper/1.0"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                with open(fallback_path, "wb") as f:
-                    f.write(resp.read())
-        except Exception:
-            pass
-
-    if os.path.exists(fallback_path) and _font_has_cjk(fallback_path):
-        _RESOLVED_FONT_PATH = fallback_path
-        return fallback_path
-
-    _RESOLVED_FONT_PATH = ""
-    return None
-
-
-def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
-    if size in _FONT_CACHE:
-        return _FONT_CACHE[size]
-    path = resolve_cjk_font_path()
-    if path:
-        try:
-            font = ImageFont.truetype(path, size=size)
-            _FONT_CACHE[size] = font
-            return font
-        except Exception:
-            pass
-    font = ImageFont.load_default()
-    _FONT_CACHE[size] = font
-    return font
-
-
-def normalize_team_name(name: str) -> str:
-    s = re.sub(r"\s+", " ", str(name or "")).strip()
-    if not s:
-        return ""
-    return re.sub(r"(?<!冠忠)南區", "冠忠南區", s)
-
-
-def strip_broadcast_parentheticals(text: str) -> str:
-    if not text:
-        return ""
-    return re.sub(
-        r"\s*[（\(][^）\)]*(?:東網|港台|HOY|RTHK|on\.cc|直播|LIVE)[^）\)]*[）\)]",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    ).strip()
-
-
-def shorten_venue_for_overview(venue: str) -> str:
-    s = re.sub(r"\s+", " ", str(venue or "")).strip()
-    if not s:
-        return ""
-    if s in VENUE_SHORT_MAP:
-        return VENUE_SHORT_MAP[s]
-    for full, short in VENUE_SHORT_MAP.items():
-        if full in s:
-            return s.replace(full, short)
-    return re.sub(r"運動場$", "", s).strip()
-
-
-def normalize_competition(raw: str, title: str = "") -> str:
-    combined = f"{raw or ''} {title or ''}".lower()
-    if "u-22" in combined or "u22" in combined:
-        return "U-22"
-    if any(k in combined for k in ("港隊", "香港隊", "國際友誼賽", "亞洲盃", "世界盃")):
-        return "港隊"
-    if any(k in combined for k in ("港超", "premier", "高級組銀牌", "足總盃", "菁英盃")):
-        return "港超聯"
-    return str(raw or "港超聯").strip()
-
-
-def is_allowed_fixture(item: Dict[str, Any]) -> bool:
-    comp = str(item.get("competition", "")).lower()
-    title = str(item.get("title", "")).lower()
-    home = str(item.get("home", "")).lower()
-    away = str(item.get("away", "")).lower()
-    blob = f"{comp} {title} {home} {away}"
-
-    if re.search(r"\bu[-\s]?22\b", blob):
-        return False
-
-    allowed_tokens = (
-        "港隊", "香港隊", "港超", "premier",
-        "高級組銀牌", "足總盃", "菁英盃", "亞冠", "acl",
-    )
-    return any(tok in blob for tok in allowed_tokens)
-
-
-def parse_match_date(item: Dict[str, Any]) -> Tuple[str, str]:
-    raw_dt = str(item.get("datetime") or item.get("date") or "").strip()
-    dt: Optional[datetime] = None
-    if raw_dt:
-        for fmt in (
-            "%Y-%m-%dT%H:%M:%S%z",
-            "%Y-%m-%d %H:%M:%S",
-            "%Y-%m-%d %H:%M",
-            "%Y-%m-%d",
-            "%m/%d %H:%M",
-        ):
-            try:
-                parsed = datetime.strptime(raw_dt[:25], fmt)
-                dt = parsed.replace(tzinfo=HK_TZ) if parsed.tzinfo is None else parsed.astimezone(HK_TZ)
-                break
-            except ValueError:
-                continue
-
-    if dt is None:
-        date_lbl = str(item.get("date_label") or "").strip()
-        time_lbl = str(item.get("time_label") or "").strip()
-        return date_lbl or "--/--", time_lbl
-
-    weekdays = ["一", "二", "三", "四", "五", "六", "日"]
-    date_lbl = f"{dt.month:02d}/{dt.day:02d} ({weekdays[dt.weekday()]})"
-    time_lbl = str(item.get("time_label") or dt.strftime("%H:%M")).strip()
-    return date_lbl, time_lbl
-
-
-def extract_fixtures(payload: Any) -> List[Dict[str, Any]]:
-    if isinstance(payload, dict):
-        raw_list = payload.get("fixtures") or payload.get("matches") or payload.get("data") or []
-    elif isinstance(payload, list):
-        raw_list = payload
-    else:
-        raw_list = []
-
-    fixtures: List[Dict[str, Any]] = []
-    for row in raw_list:
-        if not isinstance(row, dict) or not is_allowed_fixture(row):
+    for item in raw_list:
+        if not isinstance(item, dict):
             continue
 
-        title = normalize_team_name(strip_broadcast_parentheticals(row.get("title") or ""))
-        home = normalize_team_name(strip_broadcast_parentheticals(row.get("home") or ""))
-        away = normalize_team_name(strip_broadcast_parentheticals(row.get("away") or ""))
-
-        if (not home or not away) and title:
-            parts = re.split(r"\s+(?:vs|v|對)\s+", title, maxsplit=1, flags=re.IGNORECASE)
-            if len(parts) == 2:
-                home = normalize_team_name(parts[0])
-                away = normalize_team_name(parts[1])
-
-        if not home and not away:
+        cat = str(item.get("category") or item.get("calendar") or item.get("cal") or item.get("type") or "").strip()
+        title = str(item.get("title") or item.get("summary") or item.get("name") or "").strip()
+        if not title:
             continue
 
-        competition = normalize_competition(row.get("competition") or row.get("league") or "", title)
-        date_lbl, time_lbl = parse_match_date(row)
-        venue = re.sub(r"\s+", " ", str(row.get("venue") or row.get("location") or "")).strip()
+        # 排除 U-22、女子、五人等賽事
+        check_str = f"{cat} {title}".lower()
+        if any(k in check_str for k in EXCLUDE_KEYWORDS):
+            continue
 
-        fixtures.append({
-            "competition": competition,
-            "date": date_lbl,
-            "time": time_lbl,
-            "home": home or "待定",
-            "away": away or "待定",
-            "venue": venue,
+        # 只保留港超／港隊
+        if cat and not any(k in cat.lower() for k in ("hkpl", "港超", "港隊", "hk")):
+            continue
+
+        dt = parse_datetime(item.get("start") or item.get("startTime") or item.get("date") or item.get("time"))
+        if not dt or dt < cutoff:
+            continue
+
+        is_hk_team = any(k in title for k in ("香港", "港隊", "Hong Kong"))
+        tag = "香港隊" if is_hk_team else "港超聯"
+
+        if "東網" in title:
+            tag += "·東網"
+        elif "港台" in title or "RTHK" in title:
+            tag += "·港台"
+
+        clean_title = re.sub(r"\s*[\[【(（][^\]】)）]*[\]】)）]\s*", " ", title).strip()
+        location = str(item.get("location") or item.get("venue") or "").strip()
+
+        upcoming.append({
+            "dt": dt,
+            "date_str": f"{dt.strftime('%m/%d')} ({WEEKDAYS[dt.weekday()]}) {dt.strftime('%H:%M')}",
+            "short_date": f"{dt.strftime('%m/%d')}({WEEKDAYS[dt.weekday()]}) {dt.strftime('%H:%M')}",
+            "title": clean_title,
+            "tag": tag,
+            "location": location,
+            "is_hk_team": is_hk_team,
         })
 
-    return fixtures
+    upcoming.sort(key=lambda x: x["dt"])
+    return upcoming[:MAX_MATCHES]
 
+def fit_text(draw, text, font, max_width):
+    if draw.textlength(text, font=font) <= max_width:
+        return text
+    while len(text) > 1 and draw.textlength(text + "…", font=font) > max_width:
+        text = text[:-1]
+    return text + "…"
 
-def load_fixtures() -> List[Dict[str, Any]]:
-    if API_URL:
-        try:
-            req = urllib.request.Request(API_URL, headers={"User-Agent": "OneTwo-ePaper/1.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-                parsed = extract_fixtures(payload)
-                if parsed:
-                    return parsed
-        except Exception as exc:
-            print(f"[WARN] Failed to fetch API feed: {exc}")
+def draw_centered(draw, text, y, font, fill):
+    text = fit_text(draw, text, font, WIDTH - 12)
+    w = draw.textlength(text, font=font)
+    draw.text(((WIDTH - w) / 2, y), text, fill=fill, font=font)
 
-    sample = [
-        {"competition": "港超聯", "datetime": "2027-01-02 15:00", "home": "東區", "away": "理文", "venue": "小西灣運動場"},
-        {"competition": "港超聯", "datetime": "2027-01-02 15:00", "home": "和富九龍城", "away": "至尊沙田", "venue": "啟德青年運動場"},
-        {"competition": "港超聯", "datetime": "2027-01-03 16:30", "home": "港會", "away": "南區", "venue": "香港足球會足球場"},
-    ]
-    return extract_fixtures(sample)
-
-
-def measure_text(text: str, font: ImageFont.ImageFont) -> Tuple[int, int]:
-    bbox = font.getbbox(text)
-    return bbox[2] - bbox[0], bbox[3] - bbox[1]
-
-
-def _fit_text_width(text: str, max_px: int, start_size: int, min_size: int = 10, bold: bool = True) -> Tuple[ImageFont.ImageFont, int]:
-    size = start_size
-    font = load_font(size, bold=bold)
-    while size > min_size:
-        w, _ = measure_text(text, font)
-        if w <= max_px:
-            return font, w
-        size -= 1
-        font = load_font(size, bold=bold)
-    w, _ = measure_text(text, font)
-    return font, w
-
-
-def draw_crisp_text(img: Image.Image, x: int, y: int, text: str, font: ImageFont.ImageFont, fill: Tuple[int, int, int], threshold: int = 110) -> None:
-    if not text:
-        return
-    left, top, right, bottom = font.getbbox(text)
-    mw = max(1, right - left + 2)
-    mh = max(1, bottom - top + 2)
-    mask = Image.new("L", (mw, mh), 0)
-    ImageDraw.Draw(mask).text((-left + 1, -top + 1), text, font=font, fill=255)
-    mono_mask = mask.point(lambda p: 255 if p >= threshold else 0, mode="1")
-    color_layer = Image.new("RGB", (mw, mh), fill)
-    img.paste(color_layer, (x + left - 1, y + top - 1), mono_mask)
-
-
-def draw_centered_crisp_text(img: Image.Image, text: str, y: int, font: ImageFont.ImageFont, fill: Tuple[int, int, int], threshold: int = 110) -> None:
-    w, _ = measure_text(text, font)
-    draw_crisp_text(img, max(4, (WIDTH - w) // 2), y, text, font=font, fill=fill, threshold=threshold)
-
-
-def draw_header_bar(img: Image.Image, draw: ImageDraw.ImageDraw, left_label: str, page_tag: str) -> None:
-    bar_h = 26
-    gap = 6
-    pad_x = 6
-    draw.rectangle([0, 0, WIDTH, bar_h], fill=RGB_YELLOW)
-
-    f_pg = load_font(12, bold=True)
-    pg_w, _ = measure_text(page_tag, f_pg)
-    pg_x = WIDTH - pg_w - pad_x
-    draw_crisp_text(img, pg_x, 5, page_tag, font=f_pg, fill=RGB_BLACK, threshold=90)
-
-    usable_w = max(40, pg_x - pad_x - gap)
-    f_hdr, _ = _fit_text_width(left_label, max_px=usable_w, start_size=13, min_size=10, bold=True)
-    draw_crisp_text(img, pad_x, 5, left_label, font=f_hdr, fill=RGB_BLACK, threshold=90)
-
-
-def build_overview_page(fixtures: List[Dict[str, Any]], page_tag: str) -> Image.Image:
-    img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
+def draw_overview_page(matches, total_pages):
+    img = Image.new("RGB", (WIDTH, HEIGHT), WHITE)
     draw = ImageDraw.Draw(img)
-    draw_header_bar(img, draw, "港隊/港超總覽", page_tag)
+    draw.fontmode = "1"  # 關閉抗鋸齒，令細字實心清晰
 
-    f_meta = load_font(12, bold=False)
-    f_match = load_font(14, bold=True)
-    y = 33
-    for fx in fixtures[:3]:
-        meta = f"{fx['date']} {fx['time']} {shorten_venue_for_overview(fx['venue'])}".strip()
-        draw_crisp_text(img, 6, y, meta[:32], font=f_meta, fill=RGB_RED, threshold=95)
-        y += 16
-        draw_crisp_text(img, 6, y, f"{fx['home']} vs {fx['away']}"[:24], font=f_match, fill=RGB_BLACK, threshold=95)
-        y += 22
-        draw.line([(6, y - 4), (WIDTH - 6, y - 4)], fill=(210, 210, 210), width=1)
-        y += 5
+    font_header = load_font(15)
+    font_meta   = load_font(11)
+    font_match  = load_font(14)
+
+    has_hk = any(m["is_hk_team"] for m in matches)
+    header_bg = RED if has_hk else YELLOW
+    header_fg = WHITE if has_hk else BLACK
+    draw.rectangle([(0, 0), (WIDTH, 28)], fill=header_bg)
+    draw.text((8, 6), "港隊／港超總覽", fill=header_fg, font=font_header)
+    page_str = f"1/{total_pages}"
+    pw = draw.textlength(page_str, font=font_header)
+    draw.text((WIDTH - pw - 8, 6), page_str, fill=header_fg, font=font_header)
+
+    # 均分 4 場賽事，每場佔 42px
+    for i, m in enumerate(matches):
+        y = 32 + i * 42
+        meta_text = m["short_date"]
+        if m["location"]:
+            meta_text += f" {m['location']}"
+        meta_text = fit_text(draw, meta_text, font_meta, WIDTH - 10)
+        draw.text((5, y), meta_text, fill=RED, font=font_meta)
+
+        match_text = fit_text(draw, m["title"], font_match, WIDTH - 10)
+        draw.text((5, y + 15), match_text, fill=BLACK, font=font_match)
+
+        if i < len(matches) - 1:
+            draw.line([(5, y + 36), (WIDTH - 5, y + 36)], fill=BLACK, width=1)
+
     return img
 
-
-def build_single_match_page(fx: Dict[str, Any], page_tag: str) -> Image.Image:
-    img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
+def draw_single_match(m, page_idx, total_pages):
+    img = Image.new("RGB", (WIDTH, HEIGHT), WHITE)
     draw = ImageDraw.Draw(img)
-    draw_header_bar(img, draw, fx["competition"], page_tag)
+    draw.fontmode = "1"  # 關閉抗鋸齒，令 VS 同場地名清晰
 
-    f_dt = load_font(15, bold=True)
-    f_team = load_font(22, bold=True)
-    f_vs = load_font(12, bold=True)
-    f_venue = load_font(13, bold=False)
+    font_header = load_font(16)
+    font_date   = load_font(16)
+    font_team   = load_font(24)
+    font_vs     = load_font(14)
+    font_small  = load_font(13)
 
-    draw_centered_crisp_text(img, f"{fx['date']}  {fx['time']}", 36, f_dt, RGB_BLACK, threshold=95)
-    draw_centered_crisp_text(img, fx["home"], 66, f_team if len(fx["home"]) <= 4 else load_font(18, bold=True), RGB_BLACK, threshold=95)
+    header_bg = RED if m["is_hk_team"] else YELLOW
+    header_fg = WHITE if m["is_hk_team"] else BLACK
+    draw.rectangle([(0, 0), (WIDTH, 32)], fill=header_bg)
+    draw.text((10, 7), m["tag"], fill=header_fg, font=font_header)
+    page_str = f"{page_idx}/{total_pages}"
+    pw = draw.textlength(page_str, font=font_header)
+    draw.text((WIDTH - pw - 10, 7), page_str, fill=header_fg, font=font_header)
 
-    vs_w, _ = measure_text("VS", f_vs)
-    vx = (WIDTH - vs_w) // 2
-    draw.rectangle([vx - 6, 102, vx + vs_w + 6, 120], fill=RGB_RED)
-    draw_crisp_text(img, vx, 103, "VS", font=f_vs, fill=RGB_WHITE, threshold=70)
+    draw_centered(draw, m["date_str"], 42, font_date, RED)
+    draw.line([(16, 66), (WIDTH - 16, 66)], fill=BLACK, width=1)
 
-    draw_centered_crisp_text(img, fx["away"], 127, f_team if len(fx["away"]) <= 4 else load_font(18, bold=True), RGB_BLACK, threshold=95)
-    if fx["venue"]:
-        draw_centered_crisp_text(img, fx["venue"][:22], 171, f_venue, (80, 80, 80), threshold=95)
+    parts = re.split(r"\s+(?:vs|VS|v\.s\.|對)\s+|(?:vs|VS|對)", m["title"], maxsplit=1)
+    if len(parts) == 2:
+        home, away = parts[0].strip(), parts[1].strip()
+        draw_centered(draw, home, 76, font_team, BLACK)
+        draw.rectangle([(82, 108), (118, 126)], fill=RED)
+        draw_centered(draw, "VS", 109, font_vs, WHITE)
+        draw_centered(draw, away, 132, font_team, BLACK)
+    else:
+        draw_centered(draw, m["title"], 100, load_font(20), BLACK)
+
+    draw.line([(16, 170), (WIDTH - 16, 170)], fill=BLACK, width=1)
+    footer = m["location"] if m["location"] else datetime.now(HK_TZ).strftime("%m/%d %H:%M 更新")
+    draw_centered(draw, footer, 177, font_small, BLACK)
+
     return img
 
-
-def build_three_per_page(fixtures: List[Dict[str, Any]], start_idx: int, page_tag: str) -> Image.Image:
-    img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
-    draw = ImageDraw.Draw(img)
-    draw_header_bar(img, draw, "三場速覽", page_tag)
-
-    f_sub = load_font(12, bold=True)
-    f_row = load_font(14, bold=True)
-    y = 33
-    for fx in fixtures[start_idx : start_idx + 3]:
-        sub_txt = f"{fx['date']} {fx['time']} {shorten_venue_for_overview(fx['venue'])}".strip()
-        draw_crisp_text(img, 6, y, sub_txt[:32], font=f_sub, fill=RGB_RED, threshold=95)
-        y += 16
-        draw_crisp_text(img, 6, y, f"{fx['home']} vs {fx['away']}"[:24], font=f_row, fill=RGB_BLACK, threshold=95)
-        y += 22
-        draw.line([(6, y - 4), (WIDTH - 6, y - 4)], fill=(200, 200, 200), width=1)
-        y += 5
-    return img
-
-
-def quantize_to_4color(img: Image.Image) -> List[int]:
-    pixels = list(img.convert("RGB").getdata())
-    indices: List[int] = []
-    for r, g, b in pixels:
-        best_idx = IDX_WHITE
-        best_dist = 10**9
-        for idx, (pr, pg, pb) in PALETTE_RGB.items():
-            dist = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2
-            if dist < best_dist:
-                best_dist = dist
-                best_idx = idx
-        indices.append(best_idx)
-    return indices
-
-
-def pack_pages_bin(pages: List[Image.Image]) -> bytes:
-    out = bytearray()
-    for page in pages:
-        idx_list = quantize_to_4color(page)
-        for i in range(0, len(idx_list), 4):
-            b = (
-                ((idx_list[i] & 0x3) << 6)
-                | ((idx_list[i + 1] & 0x3) << 4)
-                | ((idx_list[i + 2] & 0x3) << 2)
-                | (idx_list[i + 3] & 0x3)
-            )
-            out.append(b)
-    return bytes(out)
-
-
-def build_preview_grid(pages: List[Image.Image]) -> Image.Image:
-    cols = len(pages)
-    gap = 6
-    grid = Image.new("RGB", (cols * WIDTH + (cols + 1) * gap, HEIGHT + 2 * gap), (30, 35, 42))
-    for i, p in enumerate(pages):
-        grid.paste(p, (gap + i * (WIDTH + gap), gap))
-    return grid
-
-
-def main() -> None:
-    fixtures = load_fixtures()
-    pages: List[Image.Image] = []
-    total_pages = 1 + len(fixtures)
-
-    pages.append(build_overview_page(fixtures, f"1/{total_pages}"))
-    for i, fx in enumerate(fixtures, start=2):
-        pages.append(build_single_match_page(fx, f"{i}/{total_pages}"))
-    if len(fixtures) >= 3:
-        pages.append(build_three_per_page(fixtures, 0, "3/P"))
-
-    bin_data = pack_pages_bin(pages)
-    with open(OUTPUT_BIN, "wb") as f:
-        f.write(bin_data)
-
-    preview = build_preview_grid(pages)
-    preview.save(OUTPUT_PREVIEW, format="PNG")
-    print(f"Generated {OUTPUT_BIN} ({len(bin_data)} bytes, {len(pages)} raw pages) and {OUTPUT_PREVIEW}")
-
+def convert_to_1in54g_bin(img):
+    pixels = img.load()
+    buffer = bytearray()
+    for y in range(HEIGHT):
+        for x in range(0, WIDTH, 4):
+            byte_val = 0
+            for i in range(4):
+                r, g, b = pixels[x + i, y]
+                if r > 180 and g > 180 and b > 180:
+                    code = COLOR_MAP[WHITE]
+                elif r > 180 and g > 180 and b < 100:
+                    code = COLOR_MAP[YELLOW]
+                elif r > 180 and g < 100 and b < 100:
+                    code = COLOR_MAP[RED]
+                else:
+                    code = COLOR_MAP[BLACK]
+                byte_val |= (code << (6 - i * 2))
+            buffer.append(byte_val)
+    return buffer
 
 if __name__ == "__main__":
-    main()
+    matches = get_hkpl_matches()
+    images = []
+    if not matches:
+        img = Image.new("RGB", (WIDTH, HEIGHT), WHITE)
+        draw = ImageDraw.Draw(img)
+        draw.fontmode = "1"
+        draw.rectangle([(0, 0), (WIDTH, 32)], fill=RED)
+        draw.text((10, 7), "港隊／港超", fill=WHITE, font=load_font(16))
+        draw_centered(draw, "近期暫無賽程", 90, load_font(20), BLACK)
+        images.append(img)
+    else:
+        total_pages = len(matches) + 1  # 第 1 頁總覽 + 最多 4 頁單場
+        images.append(draw_overview_page(matches, total_pages))
+        for i, m in enumerate(matches, 2):
+            images.append(draw_single_match(m, i, total_pages))
+
+    preview = Image.new("RGB", (WIDTH * len(images), HEIGHT), WHITE)
+    all_bin = bytearray()
+    for idx, im in enumerate(images):
+        preview.paste(im, (idx * WIDTH, 0))
+        all_bin.extend(convert_to_1in54g_bin(im))
+
+    preview.save("preview.png")
+    with open("schedule.bin", "wb") as f:
+        f.write(all_bin)
+    print(f"成功生成 {len(images)} 頁賽程 ({len(all_bin)} bytes)")
