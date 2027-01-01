@@ -7,7 +7,7 @@ from datetime import datetime, timezone, timedelta
 API_URL = "https://script.google.com/macros/s/AKfycbxG8pxVsDi0o8h2UAEhb6wH9Bj08CaZvH4sfA0cgzKAMCBH1IfSHYFI6fRqbouqdro14w/exec"
 WIDTH, HEIGHT = 200, 200
 HK_TZ = timezone(timedelta(hours=8))
-MAX_PAGES = 3
+MAX_MATCHES = 3
 
 BLACK  = (0, 0, 0)
 WHITE  = (255, 255, 255)
@@ -16,6 +16,9 @@ RED    = (255, 0, 0)
 
 COLOR_MAP = {BLACK: 0x0, WHITE: 0x1, YELLOW: 0x2, RED: 0x3}
 WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"]
+
+# 嚴格排除非港隊／港超賽事
+EXCLUDE_KEYWORDS = ("u22", "u-22", "u 22", "女子", "女足", "women", "五人", "futsal")
 
 def load_font(size):
     for path in ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", "font.ttf"):
@@ -69,16 +72,23 @@ def get_hkpl_matches():
     for item in raw_list:
         if not isinstance(item, dict):
             continue
-        cat = str(item.get("category") or item.get("calendar") or item.get("cal") or item.get("type") or "").lower()
-        if cat and not any(k in cat for k in ("hkpl", "港超", "港隊", "hk")):
+
+        cat = str(item.get("category") or item.get("calendar") or item.get("cal") or item.get("type") or "").strip()
+        title = str(item.get("title") or item.get("summary") or item.get("name") or "").strip()
+        if not title:
+            continue
+
+        # 先排除 U-22、女子、五人等賽事
+        check_str = f"{cat} {title}".lower()
+        if any(k in check_str for k in EXCLUDE_KEYWORDS):
+            continue
+
+        # 如果有分類欄位，只保留港超／港隊
+        if cat and not any(k in cat.lower() for k in ("hkpl", "港超", "港隊", "hk")):
             continue
 
         dt = parse_datetime(item.get("start") or item.get("startTime") or item.get("date") or item.get("time"))
         if not dt or dt < cutoff:
-            continue
-
-        title = str(item.get("title") or item.get("summary") or item.get("name") or "").strip()
-        if not title:
             continue
 
         is_hk_team = any(k in title for k in ("香港", "港隊", "Hong Kong"))
@@ -89,13 +99,13 @@ def get_hkpl_matches():
         elif "港台" in title or "RTHK" in title:
             tag += "·港台"
 
-        # 清走所有括號內容 (例如 (東網直播)、(東網收費直播))
         clean_title = re.sub(r"\s*[\[【(（][^\]】)）]*[\]】)）]\s*", " ", title).strip()
         location = str(item.get("location") or item.get("venue") or "").strip()
 
         upcoming.append({
             "dt": dt,
             "date_str": f"{dt.strftime('%m/%d')} ({WEEKDAYS[dt.weekday()]}) {dt.strftime('%H:%M')}",
+            "short_date": f"{dt.strftime('%m/%d')}({WEEKDAYS[dt.weekday()]}) {dt.strftime('%H:%M')}",
             "title": clean_title,
             "tag": tag,
             "location": location,
@@ -103,7 +113,7 @@ def get_hkpl_matches():
         })
 
     upcoming.sort(key=lambda x: x["dt"])
-    return upcoming[:MAX_PAGES]
+    return upcoming[:MAX_MATCHES]
 
 def fit_text(draw, text, font, max_width):
     if draw.textlength(text, font=font) <= max_width:
@@ -116,6 +126,41 @@ def draw_centered(draw, text, y, font, fill):
     text = fit_text(draw, text, font, WIDTH - 12)
     w = draw.textlength(text, font=font)
     draw.text(((WIDTH - w) / 2, y), text, fill=fill, font=font)
+
+def draw_overview_page(matches, total_pages):
+    img = Image.new("RGB", (WIDTH, HEIGHT), WHITE)
+    draw = ImageDraw.Draw(img)
+
+    font_header = load_font(16)
+    font_meta   = load_font(12)
+    font_match  = load_font(16)
+
+    # 頂部標題欄 (如有港隊賽事用紅底，否則黃底)
+    has_hk = any(m["is_hk_team"] for m in matches)
+    header_bg = RED if has_hk else YELLOW
+    header_fg = WHITE if has_hk else BLACK
+    draw.rectangle([(0, 0), (WIDTH, 30)], fill=header_bg)
+    draw.text((8, 6), "港隊／港超總覽", fill=header_fg, font=font_header)
+    page_str = f"1/{total_pages}"
+    pw = draw.textlength(page_str, font=font_header)
+    draw.text((WIDTH - pw - 8, 6), page_str, fill=header_fg, font=font_header)
+
+    # 逐行畫出 3 場賽事 (每場約佔 55px 高度)
+    for i, m in enumerate(matches):
+        y = 36 + i * 55
+        meta_text = m["short_date"]
+        if m["location"]:
+            meta_text += f" · {m['location']}"
+        meta_text = fit_text(draw, meta_text, font_meta, WIDTH - 12)
+        draw.text((6, y), meta_text, fill=RED, font=font_meta)
+
+        match_text = fit_text(draw, m["title"], font_match, WIDTH - 12)
+        draw.text((6, y + 18), match_text, fill=BLACK, font=font_match)
+
+        if i < len(matches) - 1:
+            draw.line([(6, y + 46), (WIDTH - 6, y + 46)], fill=BLACK, width=1)
+
+    return img
 
 def draw_single_match(m, page_idx, total_pages):
     img = Image.new("RGB", (WIDTH, HEIGHT), WHITE)
@@ -185,8 +230,10 @@ if __name__ == "__main__":
         draw_centered(draw, "近期暫無賽程", 90, load_font(20), BLACK)
         images.append(img)
     else:
-        for i, m in enumerate(matches, 1):
-            images.append(draw_single_match(m, i, len(matches)))
+        total_pages = len(matches) + 1  # 第 1 頁總覽 + 3 頁單場
+        images.append(draw_overview_page(matches, total_pages))
+        for i, m in enumerate(matches, 2):
+            images.append(draw_single_match(m, i, total_pages))
 
     preview = Image.new("RGB", (WIDTH * len(images), HEIGHT), WHITE)
     all_bin = bytearray()
@@ -198,6 +245,5 @@ if __name__ == "__main__":
     with open("schedule.bin", "wb") as f:
         f.write(all_bin)
     print(f"成功生成 {len(images)} 頁賽程 ({len(all_bin)} bytes)")
-
 
 
