@@ -129,10 +129,6 @@ def get_hkpl_matches():
         is_hk_team = any(k in title for k in ("香港", "港隊", "Hong Kong"))
         tag = "香港隊" if is_hk_team else "港超聯"
 
-               is_hk_team = any(k in title for k in ("香港", "港隊", "Hong Kong"))
-        tag = "香港隊" if is_hk_team else "港超聯"
-
-
         clean_title = re.sub(r"\s*[\[【(（][^\]】)）]*[\]】)）]\s*", " ", title).strip()
         # 南區 -> 冠忠南區
         clean_title = re.sub(r"(?<!冠忠)南區", "冠忠南區", clean_title)
@@ -297,4 +293,5 @@ if __name__ == "__main__":
     with open("schedule.bin", "wb") as f:
         f.write(all_bin)
     print(f"成功生成 {len(images)} 頁賽程 ({len(all_bin)} bytes)")
+
 
