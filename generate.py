@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """
-generate.py (v2) - OneTwo.hk / HKPL & HK National Team e-Paper Schedule Generator
+generate.py (v3) - OneTwo.hk / HKPL & HK National Team e-Paper Schedule Generator
 Target: Waveshare ESP32-S3-ePaper-1.54G (200x200, 4-color: Black, White, Yellow, Red)
 Outputs:
   - preview.png   (grid preview of all pages for GitHub inspection)
   - schedule.bin  (packed 2-bit-per-pixel 4-color pages for ESP32-S3 e-Paper)
+Changes in v3:
+  - Removed broadcast / LIVE: column completely for a cleaner 200x200 header bar
+  - Retained CJK font auto-detection & fallback (keeps 源泉圓體 font.ttf if valid)
+  - Retained 南區 -> 冠忠南區 normalization
+  - Retained venue shorthand on overview/3-per-page, full venue on single-match page
+  - Retained U-22 fixture exclusion
 """
 
 import json
@@ -56,7 +62,6 @@ VENUE_SHORT_MAP = {
     "啟德主場館": "啟德主場",
 }
 
-# Cache verified CJK font path so we only probe once per run
 _RESOLVED_FONT_PATH: Optional[str] = None
 _FONT_CACHE: Dict[int, ImageFont.ImageFont] = {}
 
@@ -97,7 +102,6 @@ def resolve_cjk_font_path() -> Optional[str]:
             print(f"[INFO] Using CJK font: {path}")
             return path
 
-    # Auto-download Noto Sans TC to local cache if running in GitHub Actions without a valid CJK font
     fallback_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "NotoSansTC-fallback.ttf")
     if not os.path.exists(fallback_path):
         url = "https://github.com/google/fonts/raw/main/ofl/notosanstc/NotoSansTC%5Bwght%5D.ttf"
@@ -147,6 +151,18 @@ def normalize_team_name(name: str) -> str:
     return re.sub(r"(?<!冠忠)南區", "冠忠南區", s)
 
 
+def strip_broadcast_parentheticals(text: str) -> str:
+    """Remove broadcast hints like （東網直播） or (LIVE) from titles."""
+    if not text:
+        return ""
+    return re.sub(
+        r"\s*[（\(][^）\)]*(?:東網|港台|HOY|RTHK|on\.cc|直播|LIVE)[^）\)]*[）\)]",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    ).strip()
+
+
 def shorten_venue_for_overview(venue: str) -> str:
     s = re.sub(r"\s+", " ", str(venue or "")).strip()
     if not s:
@@ -156,29 +172,7 @@ def shorten_venue_for_overview(venue: str) -> str:
     for full, short in VENUE_SHORT_MAP.items():
         if full in s:
             return s.replace(full, short)
-    # Strip trailing 運動場 for overview/summary pages (e.g. 小西灣運動場 -> 小西灣)
     return re.sub(r"運動場$", "", s).strip()
-
-
-def clean_broadcast(raw: str) -> str:
-    s = str(raw or "").strip()
-    if not s:
-        return ""
-    s = re.sub(r"^[（\(\[]+|[）\)\]]+$", "", s).strip()
-    s = re.sub(
-        r"^(?:直播|轉播|LIVE\s*[:：]?|TV\s*[:：]?)",
-        "",
-        s,
-        flags=re.IGNORECASE,
-    ).strip()
-    lower = s.lower()
-    if "東網" in s or "on.cc" in lower:
-        return "東網"
-    if "港台" in s or "rthk" in lower:
-        return "港台"
-    if "hoy" in lower:
-        return "HOY"
-    return s
 
 
 def normalize_competition(raw: str, title: str = "") -> str:
@@ -267,9 +261,10 @@ def extract_fixtures(payload: Any) -> List[Dict[str, Any]]:
         if not isinstance(row, dict) or not is_allowed_fixture(row):
             continue
 
-        title = normalize_team_name(row.get("title") or "")
-        home = normalize_team_name(row.get("home") or "")
-        away = normalize_team_name(row.get("away") or "")
+        raw_title = strip_broadcast_parentheticals(row.get("title") or "")
+        title = normalize_team_name(raw_title)
+        home = normalize_team_name(strip_broadcast_parentheticals(row.get("home") or ""))
+        away = normalize_team_name(strip_broadcast_parentheticals(row.get("away") or ""))
 
         if (not home or not away) and title:
             parts = re.split(r"\s+(?:vs|v|對)\s+", title, maxsplit=1, flags=re.IGNORECASE)
@@ -280,30 +275,12 @@ def extract_fixtures(payload: Any) -> List[Dict[str, Any]]:
         if not home and not away:
             continue
 
-        broadcast_raw = row.get("broadcast") or row.get("live") or ""
-        if not broadcast_raw and title:
-            m = re.search(
-                r"[（\(]([^）\)]*(?:東網|港台|HOY|RTHK|on\.cc|直播|LIVE)[^）\)]*)[）\)]",
-                title,
-                re.IGNORECASE,
-            )
-            if m:
-                broadcast_raw = m.group(1)
-                title = re.sub(
-                    r"\s*[（\(][^）\)]*(?:東網|港台|HOY|RTHK|on\.cc|直播|LIVE)[^）\)]*[）\)]",
-                    "",
-                    title,
-                    flags=re.IGNORECASE,
-                ).strip()
-
         competition = normalize_competition(row.get("competition") or row.get("league") or "", title)
-        broadcast = clean_broadcast(broadcast_raw)
         date_lbl, time_lbl = parse_match_date(row)
         venue = re.sub(r"\s+", " ", str(row.get("venue") or row.get("location") or "")).strip()
 
         fixtures.append({
             "competition": competition,
-            "broadcast": broadcast,
             "date": date_lbl,
             "time": time_lbl,
             "home": home or "待定",
@@ -329,7 +306,6 @@ def load_fixtures() -> List[Dict[str, Any]]:
     sample = [
         {
             "competition": "港超聯",
-            "broadcast": "東網",
             "datetime": "2027-01-02 15:00",
             "home": "東區",
             "away": "理文",
@@ -337,7 +313,6 @@ def load_fixtures() -> List[Dict[str, Any]]:
         },
         {
             "competition": "港超聯",
-            "broadcast": "東網",
             "datetime": "2027-01-02 15:00",
             "home": "和富九龍城",
             "away": "至尊沙田",
@@ -345,7 +320,6 @@ def load_fixtures() -> List[Dict[str, Any]]:
         },
         {
             "competition": "港超聯",
-            "broadcast": "東網",
             "datetime": "2027-01-03 16:30",
             "home": "港會",
             "away": "南區",
@@ -356,14 +330,14 @@ def load_fixtures() -> List[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Drawing Helpers (with Header Collision Prevention)
+# Drawing Helpers
 # ---------------------------------------------------------------------------
 def _fit_text_width(
     draw: ImageDraw.ImageDraw,
     text: str,
     max_px: int,
     start_size: int,
-    min_size: int = 8,
+    min_size: int = 9,
     bold: bool = True,
 ) -> Tuple[ImageFont.ImageFont, int]:
     size = start_size
@@ -395,49 +369,25 @@ def draw_centered_text(
 def draw_header_bar(
     draw: ImageDraw.ImageDraw,
     left_label: str,
-    broadcast: str,
     page_tag: str,
-) -> bool:
+) -> None:
+    """Clean top yellow bar: competition/title on left, page counter on right."""
     bar_h = 26
-    gap = 4
+    gap = 6
     pad_x = 6
     draw.rectangle([0, 0, WIDTH, bar_h], fill=RGB_YELLOW)
 
-    f_pg = load_font(10, bold=True)
+    f_pg = load_font(11, bold=True)
     pg_bbox = draw.textbbox((0, 0), page_tag, font=f_pg)
     pg_w = pg_bbox[2] - pg_bbox[0]
     pg_x = WIDTH - pg_w - pad_x
-    draw.text((pg_x, 7), page_tag, font=f_pg, fill=RGB_BLACK)
+    draw.text((pg_x, 6), page_tag, font=f_pg, fill=RGB_BLACK)
 
-    usable_w = pg_x - pad_x - gap
-
-    if broadcast:
-        live_txt = f"LIVE:{broadcast}"
-        f_live, live_w = _fit_text_width(
-            draw, live_txt, max_px=int(usable_w * 0.52), start_size=10, min_size=8, bold=True
-        )
-        comp_max_w = max(24, usable_w - live_w - gap)
-        f_hdr, comp_w = _fit_text_width(
-            draw, left_label, max_px=comp_max_w, start_size=11, min_size=8, bold=True
-        )
-
-        if comp_w + gap + live_w > usable_w:
-            f_hdr, _ = _fit_text_width(
-                draw, left_label, max_px=usable_w, start_size=11, min_size=9, bold=True
-            )
-            draw.text((pad_x, 7), left_label, font=f_hdr, fill=RGB_BLACK)
-            draw.text((WIDTH - live_w - pad_x, bar_h + 3), live_txt, font=f_live, fill=RGB_RED)
-            return True
-
-        draw.text((pad_x, 7), left_label, font=f_hdr, fill=RGB_BLACK)
-        draw.text((pad_x + comp_w + gap, 7), live_txt, font=f_live, fill=RGB_RED)
-        return False
-
+    usable_w = max(40, pg_x - pad_x - gap)
     f_hdr, _ = _fit_text_width(
-        draw, left_label, max_px=usable_w, start_size=11, min_size=9, bold=True
+        draw, left_label, max_px=usable_w, start_size=12, min_size=9, bold=True
     )
-    draw.text((pad_x, 7), left_label, font=f_hdr, fill=RGB_BLACK)
-    return False
+    draw.text((pad_x, 6), left_label, font=f_hdr, fill=RGB_BLACK)
 
 
 # ---------------------------------------------------------------------------
@@ -446,7 +396,7 @@ def draw_header_bar(
 def build_overview_page(fixtures: List[Dict[str, Any]], page_tag: str) -> Image.Image:
     img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
     draw = ImageDraw.Draw(img)
-    draw_header_bar(draw, "港隊/港超總覽", "", page_tag)
+    draw_header_bar(draw, "港隊/港超總覽", page_tag)
 
     f_meta = load_font(11, bold=False)
     f_match = load_font(13, bold=True)
@@ -469,15 +419,14 @@ def build_overview_page(fixtures: List[Dict[str, Any]], page_tag: str) -> Image.
 def build_single_match_page(fx: Dict[str, Any], page_tag: str) -> Image.Image:
     img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
     draw = ImageDraw.Draw(img)
-    live_wrapped = draw_header_bar(draw, fx["competition"], fx["broadcast"], page_tag)
+    draw_header_bar(draw, fx["competition"], page_tag)
 
     f_dt = load_font(14, bold=True)
     f_team = load_font(22, bold=True)
     f_vs = load_font(12, bold=True)
     f_venue = load_font(12, bold=False)
 
-    dt_y = 44 if live_wrapped else 38
-    draw_centered_text(draw, f"{fx['date']}  {fx['time']}", dt_y, f_dt, RGB_BLACK)
+    draw_centered_text(draw, f"{fx['date']}  {fx['time']}", 38, f_dt, RGB_BLACK)
 
     home_font = f_team if len(fx["home"]) <= 4 else load_font(17, bold=True)
     draw_centered_text(draw, fx["home"], 68, home_font, RGB_BLACK)
@@ -501,25 +450,20 @@ def build_single_match_page(fx: Dict[str, Any], page_tag: str) -> Image.Image:
 def build_three_per_page(fixtures: List[Dict[str, Any]], start_idx: int, page_tag: str) -> Image.Image:
     img = Image.new("RGB", (WIDTH, HEIGHT), RGB_WHITE)
     draw = ImageDraw.Draw(img)
-    draw_header_bar(draw, "三場速覽", "", page_tag)
+    draw_header_bar(draw, "三場速覽", page_tag)
 
-    f_sub = load_font(10, bold=True)
+    f_sub = load_font(11, bold=True)
     f_row = load_font(13, bold=True)
-    f_live = load_font(10, bold=True)
 
     y = 33
     for fx in fixtures[start_idx : start_idx + 3]:
         short_venue = shorten_venue_for_overview(fx["venue"])
         sub_txt = f"{fx['date']} {fx['time']} {short_venue}".strip()
-        draw.text((6, y), sub_txt[:28], font=f_sub, fill=RGB_BLACK)
-        if fx["broadcast"]:
-            lbl = f"LIVE:{fx['broadcast']}"
-            bbox = draw.textbbox((0, 0), lbl, font=f_live)
-            draw.text((WIDTH - (bbox[2] - bbox[0]) - 6, y), lbl, font=f_live, fill=RGB_RED)
-        y += 14
+        draw.text((6, y), sub_txt[:34], font=f_sub, fill=RGB_RED)
+        y += 15
         draw.text((6, y), f"{fx['home']} vs {fx['away']}"[:26], font=f_row, fill=RGB_BLACK)
-        y += 20
-        draw.line([(6, y - 3), (WIDTH - 6, y - 3)], fill=(200, 200, 200), width=1)
+        y += 22
+        draw.line([(6, y - 4), (WIDTH - 6, y - 4)], fill=(200, 200, 200), width=1)
         y += 6
 
     return img
