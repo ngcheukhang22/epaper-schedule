@@ -20,6 +20,41 @@ WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"]
 # 嚴格排除非港隊／港超賽事
 EXCLUDE_KEYWORDS = ("u22", "u-22", "u 22", "女子", "女足", "women", "五人", "futsal")
 
+# 香港主要球場精簡對照表
+VENUE_SHORT_MAP = {
+    "香港足球會足球場": "港會場",
+    "香港足球會": "港會場",
+    "香港大球場": "大球場",
+    "旺角大球場": "旺角場",
+    "啟德主場館": "啟德主場",
+    "啟德青年運動場": "啟德青年",
+    "小西灣運動場": "小西灣",
+    "將軍澳運動場": "將軍澳",
+    "大埔運動場": "大埔",
+    "北區運動場": "北區",
+    "深水埗運動場": "深水埗",
+    "青衣運動場": "青衣",
+    "斧山道運動場": "斧山道",
+    "香港仔運動場": "香港仔",
+    "九龍灣公園": "九龍灣",
+    "沙田運動場": "沙田",
+    "馬鞍山運動場": "馬鞍山",
+    "元朗大球場": "元朗",
+    "屯門鄧肇堅運動場": "鄧肇堅",
+}
+
+def shorten_venue(loc):
+    if not loc:
+        return ""
+    s = loc.strip()
+    for full, short in VENUE_SHORT_MAP.items():
+        if full in s:
+            return short
+    # 作客／其他球場：清走國家省市前綴及球場後綴（如：中國廣州市越秀山體育場 -> 越秀山）
+    s = re.sub(r"^(?:中國|香港)?(?:[\u4e00-\u9fff]{2,3}[省市區])*", "", s)
+    s = re.sub(r"(?:大球場|運動場|足球場|體育場|體育中心|公園)$", "", s)
+    return s.strip() or loc.strip()
+
 def load_font(size):
     for path in ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", "font.ttf"):
         if os.path.exists(path):
@@ -94,12 +129,14 @@ def get_hkpl_matches():
         is_hk_team = any(k in title for k in ("香港", "港隊", "Hong Kong"))
         tag = "香港隊" if is_hk_team else "港超聯"
 
-        if "東網" in title:
-            tag += "·東網"
-        elif "港台" in title or "RTHK" in title:
-            tag += "·港台"
+               is_hk_team = any(k in title for k in ("香港", "港隊", "Hong Kong"))
+        tag = "香港隊" if is_hk_team else "港超聯"
+
 
         clean_title = re.sub(r"\s*[\[【(（][^\]】)）]*[\]】)）]\s*", " ", title).strip()
+        # 南區 -> 冠忠南區
+        clean_title = re.sub(r"(?<!冠忠)南區", "冠忠南區", clean_title)
+
         location = str(item.get("location") or item.get("venue") or "").strip()
 
         upcoming.append({
@@ -109,6 +146,7 @@ def get_hkpl_matches():
             "title": clean_title,
             "tag": tag,
             "location": location,
+            "short_location": shorten_venue(location),
             "is_hk_team": is_hk_team,
         })
 
@@ -130,7 +168,7 @@ def draw_centered(draw, text, y, font, fill):
 def draw_overview_page(matches, total_pages):
     img = Image.new("RGB", (WIDTH, HEIGHT), WHITE)
     draw = ImageDraw.Draw(img)
-    draw.fontmode = "1"  # 關閉抗鋸齒，令細字實心清晰
+    draw.fontmode = "1"
 
     font_header = load_font(15)
     font_meta   = load_font(11)
@@ -145,12 +183,12 @@ def draw_overview_page(matches, total_pages):
     pw = draw.textlength(page_str, font=font_header)
     draw.text((WIDTH - pw - 8, 6), page_str, fill=header_fg, font=font_header)
 
-    # 均分 4 場賽事，每場佔 42px
+    # 均分 4 場賽事，每場佔 42px，球場名一律使用精簡版
     for i, m in enumerate(matches):
         y = 32 + i * 42
         meta_text = m["short_date"]
-        if m["location"]:
-            meta_text += f" {m['location']}"
+        if m["short_location"]:
+            meta_text += f" {m['short_location']}"
         meta_text = fit_text(draw, meta_text, font_meta, WIDTH - 10)
         draw.text((5, y), meta_text, fill=RED, font=font_meta)
 
@@ -165,7 +203,7 @@ def draw_overview_page(matches, total_pages):
 def draw_single_match(m, page_idx, total_pages):
     img = Image.new("RGB", (WIDTH, HEIGHT), WHITE)
     draw = ImageDraw.Draw(img)
-    draw.fontmode = "1"  # 關閉抗鋸齒，令 VS 同場地名清晰
+    draw.fontmode = "1"
 
     font_header = load_font(16)
     font_date   = load_font(16)
@@ -173,20 +211,32 @@ def draw_single_match(m, page_idx, total_pages):
     font_vs     = load_font(14)
     font_small  = load_font(13)
 
+    tag_text = m["tag"]
+    parts = re.split(r"\s+(?:vs|VS|v\.s\.|對)\s+|(?:vs|VS|對)", m["title"], maxsplit=1)
+    home, away = None, None
+
+    if len(parts) == 2:
+        home, away = parts[0].strip(), parts[1].strip()
+        # 若主隊含賽事名稱前綴（如「省港盃首回合 廣東」），將賽事名移至頂部標題，保留隊名置中顯示
+        if " " in home and re.search(r"[\u4e00-\u9fff]", home):
+            prefix, actual_home = home.rsplit(" ", 1)
+            if actual_home:
+                home = actual_home.strip()
+                tag_text = prefix.strip()
+
     header_bg = RED if m["is_hk_team"] else YELLOW
     header_fg = WHITE if m["is_hk_team"] else BLACK
     draw.rectangle([(0, 0), (WIDTH, 32)], fill=header_bg)
-    draw.text((10, 7), m["tag"], fill=header_fg, font=font_header)
     page_str = f"{page_idx}/{total_pages}"
     pw = draw.textlength(page_str, font=font_header)
+    tag_text = fit_text(draw, tag_text, font_header, WIDTH - pw - 24)
+    draw.text((10, 7), tag_text, fill=header_fg, font=font_header)
     draw.text((WIDTH - pw - 10, 7), page_str, fill=header_fg, font=font_header)
 
     draw_centered(draw, m["date_str"], 42, font_date, RED)
     draw.line([(16, 66), (WIDTH - 16, 66)], fill=BLACK, width=1)
 
-    parts = re.split(r"\s+(?:vs|VS|v\.s\.|對)\s+|(?:vs|VS|對)", m["title"], maxsplit=1)
-    if len(parts) == 2:
-        home, away = parts[0].strip(), parts[1].strip()
+    if home and away:
         draw_centered(draw, home, 76, font_team, BLACK)
         draw.rectangle([(82, 108), (118, 126)], fill=RED)
         draw_centered(draw, "VS", 109, font_vs, WHITE)
@@ -232,7 +282,7 @@ if __name__ == "__main__":
         draw_centered(draw, "近期暫無賽程", 90, load_font(20), BLACK)
         images.append(img)
     else:
-        total_pages = len(matches) + 1  # 第 1 頁總覽 + 最多 4 頁單場
+        total_pages = len(matches) + 1
         images.append(draw_overview_page(matches, total_pages))
         for i, m in enumerate(matches, 2):
             images.append(draw_single_match(m, i, total_pages))
@@ -247,3 +297,4 @@ if __name__ == "__main__":
     with open("schedule.bin", "wb") as f:
         f.write(all_bin)
     print(f"成功生成 {len(images)} 頁賽程 ({len(all_bin)} bytes)")
+
